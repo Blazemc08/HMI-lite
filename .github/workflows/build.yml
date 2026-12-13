@@ -1,0 +1,959 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Buat source code
+        run: |
+          mkdir -p '.'
+          cat > 'build.gradle' <<'CH_EOF'
+          plugins { id 'net.fabricmc.fabric-loom-remap' version '1.19-SNAPSHOT' }
+
+          version = '1.2.0'
+          group = 'com.customhand'
+
+          dependencies {
+              minecraft 'com.mojang:minecraft:1.21.11'
+              mappings loom.officialMojangMappings()
+              modImplementation 'net.fabricmc:fabric-loader:0.20.1'
+              modImplementation 'net.fabricmc.fabric-api:fabric-api:0.141.7+1.21.11'
+          }
+
+          tasks.withType(JavaCompile).configureEach { options.release = 21; options.encoding = 'UTF-8' }
+          CH_EOF
+          mkdir -p '.'
+          cat > 'gradle.properties' <<'CH_EOF'
+          org.gradle.jvmargs=-Xmx2G
+          CH_EOF
+          mkdir -p '.'
+          cat > 'settings.gradle' <<'CH_EOF'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'custom-hand'
+          CH_EOF
+          mkdir -p 'src/main/java/com/customhand'
+          cat > 'src/main/java/com/customhand/BlockInfoHud.java' <<'CH_EOF'
+          package com.customhand;
+
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.client.DeltaTracker;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.core.registries.BuiltInRegistries;
+          import net.minecraft.tags.BlockTags;
+          import net.minecraft.world.entity.LivingEntity;
+          import net.minecraft.world.item.ItemStack;
+          import net.minecraft.world.level.block.CropBlock;
+          import net.minecraft.world.level.block.state.BlockState;
+          import net.minecraft.world.phys.BlockHitResult;
+          import net.minecraft.world.phys.EntityHitResult;
+          import net.minecraft.world.phys.HitResult;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class BlockInfoHud {
+              public static void render(GuiGraphics g, DeltaTracker delta) {
+                  Minecraft mc = Minecraft.getInstance();
+                  if (!Config.INSTANCE.jade || mc.level == null || mc.screen != null || mc.hitResult == null
+                          || mc.getDebugOverlay().showDebugScreen()) return;
+
+                  List<String> lines = new ArrayList<>();
+                  ItemStack icon = ItemStack.EMPTY;
+                  if (mc.hitResult instanceof BlockHitResult hit && hit.getType() == HitResult.Type.BLOCK) {
+                      BlockState state = mc.level.getBlockState(hit.getBlockPos());
+                      icon = new ItemStack(state.getBlock().asItem());
+                      lines.add(state.getBlock().getName().getString());
+                      String tool = state.is(BlockTags.MINEABLE_WITH_PICKAXE) ? "Pickaxe"
+                              : state.is(BlockTags.MINEABLE_WITH_AXE) ? "Axe"
+                              : state.is(BlockTags.MINEABLE_WITH_SHOVEL) ? "Shovel"
+                              : state.is(BlockTags.MINEABLE_WITH_HOE) ? "Hoe" : null;
+                      if (tool != null) lines.add((mc.player.hasCorrectToolForDrops(state) ? "§a✔ " : "§c✘ ") + tool);
+                      if (state.getBlock() instanceof CropBlock crop) {
+                          lines.add("Tumbuh: " + crop.getAge(state) * 100 / crop.getMaxAge() + "%");
+                      }
+                      lines.add("§9" + modName(BuiltInRegistries.BLOCK.getKey(state.getBlock()).getNamespace()));
+                  } else if (mc.hitResult instanceof EntityHitResult hit) {
+                      lines.add(hit.getEntity().getName().getString());
+                      if (hit.getEntity() instanceof LivingEntity living) {
+                          lines.add(String.format("§c❤ %.1f / %.1f", living.getHealth(), living.getMaxHealth()));
+                      }
+                      lines.add("§9" + modName(BuiltInRegistries.ENTITY_TYPE.getKey(hit.getEntity().getType()).getNamespace()));
+                  }
+                  if (lines.isEmpty()) return;
+
+                  int text = lines.stream().mapToInt(mc.font::width).max().orElse(0);
+                  int left = icon.isEmpty() ? 6 : 26;
+                  int width = text + left + 6, x = (g.guiWidth() - width) / 2;
+                  g.fill(x, 4, x + width, 10 + lines.size() * 10, 0xC0100818);
+                  if (!icon.isEmpty()) g.renderItem(icon, x + 5, 8);
+                  for (int n = 0; n < lines.size(); n++) {
+                      g.drawString(mc.font, lines.get(n), x + left, 8 + n * 10, 0xFFFFFFFF);
+                  }
+              }
+
+              private static String modName(String id) {
+                  return FabricLoader.getInstance().getModContainer(id).map(m -> m.getMetadata().getName()).orElse(id);
+              }
+          }
+          CH_EOF
+          mkdir -p 'src/main/java/com/customhand'
+          cat > 'src/main/java/com/customhand/Config.java' <<'CH_EOF'
+          package com.customhand;
+
+          import com.google.gson.Gson;
+          import com.google.gson.GsonBuilder;
+          import net.fabricmc.loader.api.FabricLoader;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+
+          public class Config {
+              public static class Pose {
+                  public float x, y, z, scale = 1, pitch, yaw, roll;
+                  public Pose copy() { return new Gson().fromJson(new Gson().toJson(this), Pose.class); }
+              }
+
+              public boolean enabled = true, offHand = true, block3d = true, jade = true, jei = true, rainbow = true;
+              public int blur = 1; // 0 = off, 1..3
+              public Pose mainArm = new Pose(), offArm = new Pose(), mainItem = new Pose(), offItem = new Pose();
+
+              private static final Path FILE = FabricLoader.getInstance().getConfigDir().resolve("customhand.json");
+              public static Config INSTANCE = load();
+
+              private static Config load() {
+                  try {
+                      Config c = new Gson().fromJson(Files.readString(FILE), Config.class);
+                      if (c != null) return c;
+                  } catch (Exception ignored) { }
+                  return new Config();
+              }
+
+              public static void save() {
+                  try {
+                      Files.writeString(FILE, new GsonBuilder().setPrettyPrinting().create().toJson(INSTANCE));
+                  } catch (Exception e) {
+                      e.printStackTrace();
+                  }
+              }
+          }
+          CH_EOF
+          mkdir -p 'src/main/java/com/customhand'
+          cat > 'src/main/java/com/customhand/CustomHand.java' <<'CH_EOF'
+          package com.customhand;
+
+          import com.customhand.mixin.ContainerScreenAccessor;
+          import com.mojang.blaze3d.platform.InputConstants;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+          import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderEvents;
+          import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
+          import net.fabricmc.fabric.api.client.screen.v1.ScreenKeyboardEvents;
+          import net.fabricmc.fabric.api.client.screen.v1.Screens;
+          import net.minecraft.client.KeyMapping;
+          import net.minecraft.client.gui.components.Button;
+          import net.minecraft.client.gui.components.EditBox;
+          import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.resources.Identifier;
+          import net.minecraft.world.inventory.Slot;
+          import org.lwjgl.glfw.GLFW;
+
+          public class CustomHand implements ClientModInitializer {
+              @Override
+              public void onInitializeClient() {
+                  KeyMapping.Category category = KeyMapping.Category.register(Identifier.fromNamespaceAndPath("customhand", "main"));
+                  KeyMapping settings = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+                          "key.customhand.settings", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_K, category));
+                  KeyMapping recipes = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+                          "key.customhand.recipes", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_J, category));
+
+                  ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+                      while (settings.consumeClick()) mc.setScreen(new SettingsScreen());
+                      while (recipes.consumeClick()) if (Config.INSTANCE.jei) mc.setScreen(new RecipeScreen(null, null, false));
+                  });
+
+                  WorldRenderEvents.BEFORE_BLOCK_OUTLINE.register(RainbowOutline::render);
+
+                  HudElementRegistry.addLast(Identifier.fromNamespaceAndPath("customhand", "block_info"), BlockInfoHud::render);
+
+                  ScreenEvents.AFTER_INIT.register((mc, screen, w, h) -> {
+                      if (!(screen instanceof AbstractContainerScreen<?> container) || !Config.INSTANCE.jei) return;
+                      Screens.getButtons(screen).add(Button.builder(Component.literal("Resep"),
+                              b -> mc.setScreen(new RecipeScreen(screen, null, false))).bounds(4, 4, 44, 18).build());
+                      ScreenKeyboardEvents.allowKeyPress(screen).register((s, key) -> {
+                          boolean recipe = key.key() == GLFW.GLFW_KEY_R, uses = key.key() == GLFW.GLFW_KEY_U;
+                          if ((!recipe && !uses) || s.getFocused() instanceof EditBox) return true;
+                          Slot slot = ((ContainerScreenAccessor) container).customhand$getHoveredSlot();
+                          if (slot == null || !slot.hasItem()) return true;
+                          mc.setScreen(new RecipeScreen(s, slot.getItem().getItem(), uses));
+                          return false;
+                      });
+                  });
+              }
+          }
+          CH_EOF
+          mkdir -p 'src/main/java/com/customhand'
+          cat > 'src/main/java/com/customhand/HandRender.java' <<'CH_EOF'
+          package com.customhand;
+
+          import com.mojang.blaze3d.vertex.PoseStack;
+          import com.mojang.math.Axis;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.player.AbstractClientPlayer;
+          import net.minecraft.client.renderer.ItemInHandRenderer;
+          import net.minecraft.client.renderer.SubmitNodeCollector;
+          import net.minecraft.client.renderer.entity.player.AvatarRenderer;
+          import net.minecraft.client.renderer.texture.OverlayTexture;
+          import net.minecraft.core.registries.BuiltInRegistries;
+          import net.minecraft.resources.Identifier;
+          import net.minecraft.world.InteractionHand;
+          import net.minecraft.world.entity.HumanoidArm;
+          import net.minecraft.world.entity.player.PlayerModelPart;
+          import net.minecraft.world.item.*;
+          import net.minecraft.world.level.block.EntityBlock;
+          import net.minecraft.world.level.block.RenderShape;
+          import net.minecraft.world.level.block.state.BlockState;
+          import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+
+          public class HandRender {
+              /** Returns true when vanilla rendering must be cancelled. */
+              public static boolean render(ItemInHandRenderer renderer, AbstractClientPlayer player, InteractionHand hand,
+                                           float swing, ItemStack stack, float equip, PoseStack pose,
+                                           SubmitNodeCollector collector, int light) {
+                  Config c = Config.INSTANCE;
+                  boolean main = hand == InteractionHand.MAIN_HAND;
+                  // Vanilla animations for eating, bow, blocking, maps and crossbow
+                  if (!c.enabled || player.isScoping() || player.isAutoSpinAttack()
+                          || (player.isUsingItem() && player.getUsedItemHand() == hand)
+                          || stack.is(Items.FILLED_MAP) || stack.getItem() instanceof CrossbowItem) return false;
+                  if (!main && stack.isEmpty() && !c.offHand) return false;
+
+                  HumanoidArm arm = main ? player.getMainArm() : player.getMainArm().getOpposite();
+                  boolean right = arm == HumanoidArm.RIGHT;
+                  float side = right ? 1 : -1;
+                  Config.Pose a = main ? c.mainArm : c.offArm;
+                  Config.Pose i = main ? c.mainItem : c.offItem;
+                  float root = (float) Math.sin(Math.sqrt(swing) * Math.PI);
+
+                  pose.pushPose();
+                  // (0.5, -0.22, -0.9) = hand position in view space
+                  pose.translate(side * (0.5f + a.x - 0.25f * root),
+                          -0.22f + a.y - 0.6f * equip + 0.1f * (float) Math.sin(Math.sqrt(swing) * Math.PI * 2),
+                          -0.9f - a.z - 0.2f * (float) Math.sin(swing * Math.PI));
+                  rotate(pose, a, side);
+                  pose.mulPose(Axis.XP.rotationDegrees(-40 * root));
+                  pose.scale(a.scale, a.scale, a.scale);
+
+                  if (!player.isInvisible()) {
+                      pose.pushPose();
+                      pose.mulPose(Axis.XP.rotationDegrees(-50));
+                      pose.mulPose(Axis.YP.rotationDegrees(180)); // outer side out, front side up
+                      pose.translate(side * 6 / 16f, -12 / 16f, 0);
+                      AvatarRenderer<AbstractClientPlayer> avatar =
+                              Minecraft.getInstance().getEntityRenderDispatcher().getPlayerRenderer(player);
+                      Identifier skin = player.getSkin().body().texturePath();
+                      if (right) avatar.renderRightHand(pose, collector, light, skin, player.isModelPartShown(PlayerModelPart.RIGHT_SLEEVE));
+                      else avatar.renderLeftHand(pose, collector, light, skin, player.isModelPartShown(PlayerModelPart.LEFT_SLEEVE));
+                      pose.popPose();
+                  }
+
+                  if (!stack.isEmpty()) {
+                      pose.translate(side * i.x, i.y, -i.z);
+                      rotate(pose, i, side);
+                      pose.scale(i.scale, i.scale, i.scale);
+                      BlockState state = stack.getItem() instanceof BlockItem item ? item.getBlock().defaultBlockState() : null;
+                      if (stack.getItem() instanceof ShieldItem) {
+                          // Strapped to the forearm: behind the arm, a bit lower and to the outside
+                          pose.translate(side * 0.08f, -0.18f, 0.06f);
+                          pose.mulPose(Axis.ZP.rotationDegrees(-side * 25));
+                          pose.mulPose(Axis.YP.rotationDegrees(180 + side * 15));
+                          pose.scale(0.65f, 0.65f, 0.65f);
+                          pose.translate(0.5f, 0.5f, 0.5f);
+                          renderer.renderItem(player, stack, ItemDisplayContext.NONE, pose, collector, light);
+                      } else if (c.block3d && state != null && state.getRenderShape() == RenderShape.MODEL
+                              && !(state.getBlock() instanceof EntityBlock)
+                              && !state.hasProperty(BlockStateProperties.DOUBLE_BLOCK_HALF)) {
+                          // Sitting on top of the hand
+                          pose.translate(0, 0.08f, -0.02f);
+                          pose.mulPose(Axis.YP.rotationDegrees(side * 45));
+                          pose.scale(0.26f, 0.26f, 0.26f);
+                          pose.translate(-0.5f, 0, -0.5f);
+                          collector.submitBlock(pose, state, light, OverlayTexture.NO_OVERLAY, 0);
+                      } else {
+                          gripInFist(pose, side, wristAngle(stack));
+                          renderer.renderItem(player, stack, right ? ItemDisplayContext.THIRD_PERSON_RIGHT_HAND
+                                  : ItemDisplayContext.THIRD_PERSON_LEFT_HAND, pose, collector, light);
+                      }
+                  }
+                  pose.popPose();
+                  return true;
+              }
+
+              /** Same steps vanilla uses to put an item in a player model's hand, following our arm. */
+              private static void gripInFist(PoseStack pose, float side, float wrist) {
+                  pose.mulPose(Axis.XP.rotationDegrees(-50));
+                  pose.mulPose(Axis.YP.rotationDegrees(180));
+                  pose.translate(side * 6 / 16f, -12 / 16f, 0);
+                  pose.translate(-side * 5 / 16f, 2 / 16f, 0); // shoulder pivot
+                  pose.mulPose(Axis.ZP.rotation(side * 0.1f));
+                  pose.mulPose(Axis.XP.rotationDegrees(-90));
+                  pose.mulPose(Axis.YP.rotationDegrees(180));
+                  pose.translate(side / 16f, 0.5f / 16f, -9 / 16f); // inside the fist
+                  pose.mulPose(Axis.XP.rotationDegrees(wrist)); // bend the wrist so the item stands up
+                  pose.scale(0.75f, 0.75f, 0.75f);
+              }
+
+              private static float wristAngle(ItemStack stack) {
+                  String id = BuiltInRegistries.ITEM.getKey(stack.getItem()).getPath();
+                  boolean tool = id.matches(".*_(sword|axe|pickaxe|shovel|hoe|spear|rod)|mace|stick|bone");
+                  if (tool) return -100; // blade up, slightly forward
+                  if (stack.getItem() instanceof BlockItem || stack.is(Items.TRIDENT) || stack.is(Items.BOW)) return -90;
+                  return -40; // flat items face the camera
+              }
+
+              private static void rotate(PoseStack pose, Config.Pose p, float side) {
+                  pose.mulPose(Axis.XP.rotationDegrees(p.pitch));
+                  pose.mulPose(Axis.YP.rotationDegrees(side * p.yaw));
+                  pose.mulPose(Axis.ZP.rotationDegrees(side * p.roll));
+              }
+          }
+          CH_EOF
+          mkdir -p 'src/main/java/com/customhand'
+          cat > 'src/main/java/com/customhand/RainbowOutline.java' <<'CH_EOF'
+          package com.customhand;
+
+          import com.mojang.blaze3d.vertex.PoseStack;
+          import com.mojang.blaze3d.vertex.VertexConsumer;
+          import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderContext;
+          import net.minecraft.client.renderer.rendertype.RenderTypes;
+          import net.minecraft.client.renderer.state.BlockOutlineRenderState;
+          import net.minecraft.core.BlockPos;
+          import net.minecraft.world.phys.Vec3;
+
+          public class RainbowOutline {
+              /** Returns false to replace the vanilla outline. */
+              public static boolean render(WorldRenderContext context, BlockOutlineRenderState outline) {
+                  if (!Config.INSTANCE.rainbow) return true;
+                  Vec3 camera = context.worldState().cameraRenderState.pos;
+                  BlockPos pos = outline.pos();
+                  double ox = pos.getX() - camera.x, oy = pos.getY() - camera.y, oz = pos.getZ() - camera.z;
+                  PoseStack.Pose pose = context.matrices().last();
+                  VertexConsumer lines = context.consumers().getBuffer(RenderTypes.lines());
+                  float time = (System.currentTimeMillis() % 3000) / 3000f;
+
+                  outline.shape().forAllEdges((x1, y1, z1, x2, y2, z2) -> {
+                      float dx = (float) (x2 - x1), dy = (float) (y2 - y1), dz = (float) (z2 - z1);
+                      float length = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
+                      if (length == 0) return;
+                      vertex(lines, pose, ox + x1, oy + y1, oz + z1, dx / length, dy / length, dz / length,
+                              time + (float) (x1 + y1 + z1) / 3);
+                      vertex(lines, pose, ox + x2, oy + y2, oz + z2, dx / length, dy / length, dz / length,
+                              time + (float) (x2 + y2 + z2) / 3);
+                  });
+                  return false;
+              }
+
+              private static void vertex(VertexConsumer lines, PoseStack.Pose pose, double x, double y, double z,
+                                         float nx, float ny, float nz, float hue) {
+                  lines.addVertex(pose, (float) x, (float) y, (float) z)
+                          .setColor(0xFF000000 | java.awt.Color.HSBtoRGB(hue, 1, 1))
+                          .setNormal(pose, nx, ny, nz)
+                          .setLineWidth(4);
+              }
+          }
+          CH_EOF
+          mkdir -p 'src/main/java/com/customhand'
+          cat > 'src/main/java/com/customhand/RecipeScreen.java' <<'CH_EOF'
+          package com.customhand;
+
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.client.gui.components.Button;
+          import net.minecraft.client.gui.components.EditBox;
+          import net.minecraft.client.gui.screens.Screen;
+          import net.minecraft.client.input.MouseButtonEvent;
+          import net.minecraft.core.registries.BuiltInRegistries;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.world.item.Item;
+          import net.minecraft.world.item.ItemStack;
+          import net.minecraft.world.item.Items;
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.Locale;
+
+          public class RecipeScreen extends Screen {
+              private static final int COLS = 8, CELL = 18;
+              private final Screen parent;
+              private Item selected;
+              private boolean uses;
+              private int page, index;
+              private String query = "";
+              private List<Item> items = new ArrayList<>();
+              private List<Recipes.Recipe> found = List.of();
+              private ItemStack hovered = ItemStack.EMPTY;
+
+              public RecipeScreen(Screen parent, Item selected, boolean uses) {
+                  super(Component.literal("Resep"));
+                  this.parent = parent;
+                  this.selected = selected;
+                  this.uses = uses;
+              }
+
+              private void button(String label, int x, int y, int w, Runnable action) {
+                  addRenderableWidget(Button.builder(Component.literal(label), b -> action.run()).bounds(x, y, w, 18).build());
+              }
+
+              private int rows() { return Math.max(1, (height - 54) / CELL); }
+              private int panelX() { return 16 + COLS * CELL; }
+
+              @Override
+              protected void init() {
+                  EditBox search = new EditBox(font, 8, 6, COLS * CELL, 16, Component.literal("Cari"));
+                  search.setValue(query);
+                  search.setResponder(s -> { query = s; page = 0; filter(); });
+                  addRenderableWidget(search);
+                  button("<", 8, height - 24, 30, () -> turn(-1));
+                  button(">", 8 + COLS * CELL - 30, height - 24, 30, () -> turn(1));
+                  int x = panelX();
+                  button("Resep", x, 6, 50, () -> { uses = false; refresh(); });
+                  button("Kegunaan", x + 54, 6, 60, () -> { uses = true; refresh(); });
+                  button("Tutup", width - 50, 6, 44, this::onClose);
+                  button("<", x, height - 24, 30, () -> index = Math.max(0, index - 1));
+                  button(">", x + 100, height - 24, 30, () -> index = Math.max(0, Math.min(found.size() - 1, index + 1)));
+                  filter();
+                  refresh();
+              }
+
+              private void filter() {
+                  String q = query.toLowerCase(Locale.ROOT);
+                  items = BuiltInRegistries.ITEM.stream().filter(i -> i != Items.AIR)
+                          .filter(i -> new ItemStack(i).getHoverName().getString().toLowerCase(Locale.ROOT).contains(q)
+                                  || BuiltInRegistries.ITEM.getKey(i).getPath().contains(q))
+                          .toList();
+              }
+
+              private void turn(int by) {
+                  int pages = Math.max(1, (int) Math.ceil(items.size() / (double) (COLS * rows())));
+                  page = Math.floorMod(page + by, pages);
+              }
+
+              private void refresh() {
+                  index = 0;
+                  found = selected == null ? List.of() : Recipes.find(selected, uses);
+              }
+
+              private Item itemAt(double mx, double my) {
+                  int col = (int) Math.floor((mx - 8) / CELL), row = (int) Math.floor((my - 26) / CELL);
+                  if (col < 0 || col >= COLS || row < 0 || row >= rows()) return null;
+                  int n = page * COLS * rows() + row * COLS + col;
+                  return n < items.size() ? items.get(n) : null;
+              }
+
+              private void slot(GuiGraphics g, Item item, int count, int x, int y, int mx, int my) {
+                  g.fill(x, y, x + 17, y + 17, 0x60FFFFFF);
+                  if (item == null) return;
+                  ItemStack stack = new ItemStack(item, count);
+                  g.renderItem(stack, x, y);
+                  g.renderItemDecorations(font, stack, x, y);
+                  if (mx >= x && mx < x + 17 && my >= y && my < y + 17) hovered = stack;
+              }
+
+              @Override
+              public void render(GuiGraphics g, int mx, int my, float delta) {
+                  super.render(g, mx, my, delta);
+                  hovered = ItemStack.EMPTY;
+                  int start = page * COLS * rows();
+                  for (int n = 0; n < COLS * rows() && start + n < items.size(); n++) {
+                      slot(g, items.get(start + n), 1, 8 + n % COLS * CELL, 26 + n / COLS * CELL, mx, my);
+                  }
+                  int x = panelX(), y = 32;
+                  if (selected == null) {
+                      g.drawString(font, "Pilih item di kiri", x, y, 0xFFFFFFFF);
+                  } else if (found.isEmpty()) {
+                      g.drawString(font, "Tidak ada resep", x, y, 0xFFFF7777);
+                  } else {
+                      Recipes.Recipe r = found.get(index);
+                      g.drawString(font, r.type().replace('_', ' ') + " (" + (index + 1) + "/" + found.size() + ")", x, y, 0xFFFFFF55);
+                      boolean shaped = r.type().equals("crafting_shaped");
+                      long time = System.currentTimeMillis() / 1000;
+                      for (int n = 0; n < r.inputs().size(); n++) {
+                          List<Item> options = r.inputs().get(n);
+                          Item item = options.isEmpty() ? null : options.get((int) (time % options.size()));
+                          slot(g, item, 1, x + n % 3 * CELL, y + 14 + n / 3 * CELL, mx, my);
+                      }
+                      int rowsUsed = shaped ? 3 : Math.max(1, (r.inputs().size() + 2) / 3);
+                      int outY = y + 14 + (rowsUsed - 1) * CELL / 2;
+                      g.drawString(font, "→", x + 62, outY + 5, 0xFFFFFFFF);
+                      slot(g, r.output(), r.count(), x + 80, outY, mx, my);
+                  }
+                  if (!hovered.isEmpty()) g.setTooltipForNextFrame(font, hovered, mx, my);
+              }
+
+              @Override
+              public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
+                  Item item = itemAt(event.x(), event.y());
+                  if (item == null && !hovered.isEmpty()) item = hovered.getItem();
+                  if (item != null) {
+                      selected = item;
+                      uses = event.button() == 1;
+                      refresh();
+                      return true;
+                  }
+                  return super.mouseClicked(event, doubleClick);
+              }
+
+              @Override
+              public boolean mouseScrolled(double mx, double my, double dx, double dy) {
+                  turn(dy > 0 ? -1 : 1);
+                  return true;
+              }
+
+              @Override public void onClose() { minecraft.setScreen(parent); }
+              @Override public boolean isPauseScreen() { return false; }
+          }
+          CH_EOF
+          mkdir -p 'src/main/java/com/customhand'
+          cat > 'src/main/java/com/customhand/Recipes.java' <<'CH_EOF'
+          package com.customhand;
+
+          import com.google.gson.*;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.core.registries.BuiltInRegistries;
+          import net.minecraft.resources.Identifier;
+          import net.minecraft.world.item.Item;
+          import net.minecraft.world.item.Items;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.*;
+          import java.util.stream.Stream;
+
+          /** Reads vanilla recipes from the game jar, so it also works on servers. */
+          public class Recipes {
+              public record Recipe(String type, List<List<Item>> inputs, Item output, int count) { }
+
+              private static List<Recipe> all;
+              private static final Map<String, List<Item>> TAGS = new HashMap<>();
+
+              public static List<Recipe> find(Item item, boolean uses) {
+                  if (all == null) load();
+                  return all.stream().filter(r -> uses
+                          ? r.inputs().stream().anyMatch(s -> s.contains(item))
+                          : r.output() == item).toList();
+              }
+
+              private static Optional<Path> path(String p) {
+                  return FabricLoader.getInstance().getModContainer("minecraft").flatMap(m -> m.findPath(p));
+              }
+
+              private static void load() {
+                  all = new ArrayList<>();
+                  path("data/minecraft/recipe").ifPresent(dir -> {
+                      try (Stream<Path> files = Files.list(dir)) {
+                          files.forEach(f -> {
+                              try { parse(JsonParser.parseString(Files.readString(f)).getAsJsonObject()); }
+                              catch (Exception ignored) { }
+                          });
+                      } catch (Exception e) {
+                          e.printStackTrace();
+                      }
+                  });
+              }
+
+              private static void parse(JsonObject json) {
+                  if (!json.has("result")) return;
+                  String type = json.get("type").getAsString().replace("minecraft:", "");
+                  JsonElement result = json.get("result");
+                  Item out = item(result.isJsonPrimitive() ? result.getAsString() : result.getAsJsonObject().get("id").getAsString());
+                  int count = result.isJsonObject() && result.getAsJsonObject().has("count")
+                          ? result.getAsJsonObject().get("count").getAsInt() : 1;
+
+                  List<List<Item>> in = new ArrayList<>();
+                  if (type.equals("crafting_shaped")) {
+                      JsonObject key = json.getAsJsonObject("key");
+                      JsonArray rows = json.getAsJsonArray("pattern");
+                      for (int r = 0; r < 3; r++) {
+                          String row = r < rows.size() ? rows.get(r).getAsString() : "";
+                          for (int c = 0; c < 3; c++) {
+                              char ch = c < row.length() ? row.charAt(c) : ' ';
+                              in.add(ch == ' ' ? List.of() : ingredient(key.get(String.valueOf(ch))));
+                          }
+                      }
+                  } else if (json.has("ingredients")) {
+                      for (JsonElement e : json.getAsJsonArray("ingredients")) in.add(ingredient(e));
+                  } else {
+                      for (String k : new String[]{"ingredient", "template", "base", "addition", "input", "material"}) {
+                          if (json.has(k)) in.add(ingredient(json.get(k)));
+                      }
+                  }
+                  all.add(new Recipe(type, in, out, count));
+              }
+
+              private static Item item(String id) { return BuiltInRegistries.ITEM.getValue(Identifier.parse(id)); }
+
+              private static List<Item> ingredient(JsonElement e) {
+                  if (e.isJsonArray()) {
+                      List<Item> list = new ArrayList<>();
+                      e.getAsJsonArray().forEach(x -> list.addAll(ingredient(x)));
+                      return list;
+                  }
+                  String s = e.getAsString();
+                  if (s.startsWith("#")) return tag(s.substring(1));
+                  Item item = item(s);
+                  return item == Items.AIR ? List.of() : List.of(item);
+              }
+
+              private static List<Item> tag(String id) {
+                  List<Item> cached = TAGS.get(id);
+                  if (cached != null) return cached;
+                  List<Item> list = new ArrayList<>();
+                  path("data/minecraft/tags/item/" + Identifier.parse(id).getPath() + ".json").ifPresent(f -> {
+                      try {
+                          for (JsonElement v : JsonParser.parseString(Files.readString(f)).getAsJsonObject().getAsJsonArray("values")) {
+                              list.addAll(ingredient(v));
+                          }
+                      } catch (Exception ignored) { }
+                  });
+                  TAGS.put(id, list);
+                  return list;
+              }
+          }
+          CH_EOF
+          mkdir -p 'src/main/java/com/customhand'
+          cat > 'src/main/java/com/customhand/SettingsScreen.java' <<'CH_EOF'
+          package com.customhand;
+
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.client.gui.components.AbstractSliderButton;
+          import net.minecraft.client.gui.components.Button;
+          import net.minecraft.client.gui.screens.Screen;
+          import net.minecraft.network.chat.Component;
+          import java.util.Locale;
+          import java.util.function.BooleanSupplier;
+          import java.util.function.Consumer;
+          import java.util.function.Supplier;
+
+          public class SettingsScreen extends Screen {
+              private static final int W = 116;
+              private boolean off, item, preview;
+
+              public SettingsScreen() { super(Component.literal("Custom Hand Settings")); }
+
+              private Config.Pose pose() {
+                  Config c = Config.INSTANCE;
+                  return off ? (item ? c.offItem : c.offArm) : (item ? c.mainItem : c.mainArm);
+              }
+
+              private void set(Config.Pose p) {
+                  Config c = Config.INSTANCE;
+                  if (off) { if (item) c.offItem = p; else c.offArm = p; }
+                  else { if (item) c.mainItem = p; else c.mainArm = p; }
+              }
+
+              private void button(String label, int x, int y, int w, Runnable action) {
+                  addRenderableWidget(Button.builder(Component.literal(label), b -> { action.run(); rebuildWidgets(); })
+                          .bounds(x, y, w, 20).build());
+              }
+
+              private void toggle(String label, int x, int y, int w, BooleanSupplier get, Consumer<Boolean> set) {
+                  button(label + (get.getAsBoolean() ? ": §aON" : ": §cOFF"), x, y, w, () -> set.accept(!get.getAsBoolean()));
+              }
+
+              @Override
+              protected void init() {
+                  button(preview ? "Tampilkan menu" : "Live preview", width - 100, 4, 96, () -> preview = !preview);
+                  if (preview) return;
+                  Config c = Config.INSTANCE;
+                  int x = 6, x2 = x + W + 4;
+                  toggle("Mod", x, 18, 76, () -> c.enabled, v -> c.enabled = v);
+                  toggle("Blok 3D", x + 78, 18, 80, () -> c.block3d, v -> c.block3d = v);
+                  toggle("Kiri", x + 160, 18, 76, () -> c.offHand, v -> c.offHand = v);
+                  toggle("Jade", x, 40, 58, () -> c.jade, v -> c.jade = v);
+                  toggle("JEI", x + 60, 40, 58, () -> c.jei, v -> c.jei = v);
+                  toggle("RGB", x + 120, 40, 58, () -> c.rainbow, v -> c.rainbow = v);
+                  button("Blur: " + (c.blur == 0 ? "§cOFF" : "§a" + c.blur), x + 180, 40, 56, () -> c.blur = (c.blur + 1) % 4);
+                  button(off ? "Tangan: Off" : "Tangan: Main", x, 62, W, () -> off = !off);
+                  button(item ? "Edit: Item" : "Edit: Lengan", x2, 62, W, () -> item = !item);
+
+                  slider(x, 84, "Sideways", -1, 1, 0, () -> pose().x, v -> pose().x = v);
+                  slider(x2, 84, "Up / Down", -1, 1, 0, () -> pose().y, v -> pose().y = v);
+                  slider(x, 106, "Fwd / Back", -1, 1, 0, () -> pose().z, v -> pose().z = v);
+                  slider(x2, 106, "Scale", 0.3f, 2, 1, () -> pose().scale, v -> pose().scale = v);
+                  slider(x, 128, "Pitch", -180, 180, 0, () -> pose().pitch, v -> pose().pitch = v);
+                  slider(x2, 128, "Yaw", -180, 180, 0, () -> pose().yaw, v -> pose().yaw = v);
+                  slider(x, 150, "Roll", -180, 180, 0, () -> pose().roll, v -> pose().roll = v);
+                  button("Mirror Hand", x2, 150, W, () -> {
+                      if (off) { if (item) c.mainItem = c.offItem.copy(); else c.mainArm = c.offArm.copy(); }
+                      else { if (item) c.offItem = c.mainItem.copy(); else c.offArm = c.mainArm.copy(); }
+                  });
+
+                  button("Reset This Page", x, 176, 92, () -> set(new Config.Pose()));
+                  button("Reset All", x + 94, 176, 70, () -> Config.INSTANCE = new Config());
+                  button("Done", x + 166, 176, 70, this::onClose);
+              }
+
+              private interface FloatSet { void accept(float v); }
+
+              private void slider(int x, int y, String name, float min, float max, float def, Supplier<Float> get, FloatSet set) {
+                  addRenderableWidget(new AbstractSliderButton(x, y, W - 18, 20, Component.empty(),
+                          Math.clamp((get.get() - min) / (max - min), 0f, 1f)) {
+                      { updateMessage(); }
+                      @Override protected void updateMessage() {
+                          setMessage(Component.literal(name + String.format(Locale.ROOT, ": %.2f", get.get())));
+                      }
+                      @Override protected void applyValue() {
+                          set.accept(Math.round((min + (float) value * (max - min)) * 100) / 100f);
+                      }
+                  });
+                  button("R", x + W - 17, y, 17, () -> set.accept(def));
+              }
+
+              @Override
+              public void renderBackground(GuiGraphics g, int mouseX, int mouseY, float delta) {
+                  if (preview) return;
+                  g.fill(2, 2, 246, 200, 0xA0101418);
+                  g.drawString(font, title, 8, 7, 0xFFFFFFFF);
+              }
+
+              @Override public boolean isPauseScreen() { return false; }
+
+              @Override
+              public void removed() { Config.save(); }
+          }
+          CH_EOF
+          mkdir -p 'src/main/java/com/customhand/mixin'
+          cat > 'src/main/java/com/customhand/mixin/ContainerScreenAccessor.java' <<'CH_EOF'
+          package com.customhand.mixin;
+
+          import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
+          import net.minecraft.world.inventory.Slot;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.gen.Accessor;
+
+          @Mixin(AbstractContainerScreen.class)
+          public interface ContainerScreenAccessor {
+              @Accessor("hoveredSlot")
+              Slot customhand$getHoveredSlot();
+          }
+          CH_EOF
+          mkdir -p 'src/main/java/com/customhand/mixin'
+          cat > 'src/main/java/com/customhand/mixin/GameRendererMixin.java' <<'CH_EOF'
+          package com.customhand.mixin;
+
+          import com.customhand.Config;
+          import com.mojang.blaze3d.resource.GraphicsResourceAllocator;
+          import net.minecraft.client.DeltaTracker;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.renderer.GameRenderer;
+          import net.minecraft.client.renderer.PostChain;
+          import net.minecraft.resources.Identifier;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+          import java.util.Set;
+
+          @Mixin(GameRenderer.class)
+          public class GameRendererMixin {
+              // After the world and hand, before the GUI, so the HUD stays sharp
+              @Inject(method = "render", require = 0, at = @At(value = "INVOKE", shift = At.Shift.AFTER,
+                      target = "Lnet/minecraft/client/renderer/GameRenderer;renderLevel(Lnet/minecraft/client/DeltaTracker;)V"))
+              private void customhand$motionBlur(DeltaTracker delta, boolean renderLevel, CallbackInfo ci) {
+                  int level = Config.INSTANCE.blur;
+                  if (level < 1 || level > 3) return;
+                  PostChain chain = Minecraft.getInstance().getShaderManager().getPostChain(
+                          Identifier.fromNamespaceAndPath("customhand", "motion_" + level), Set.of(PostChain.MAIN_TARGET_ID));
+                  if (chain != null) chain.process(Minecraft.getInstance().getMainRenderTarget(), GraphicsResourceAllocator.UNPOOLED);
+              }
+          }
+          CH_EOF
+          mkdir -p 'src/main/java/com/customhand/mixin'
+          cat > 'src/main/java/com/customhand/mixin/ItemInHandRendererMixin.java' <<'CH_EOF'
+          package com.customhand.mixin;
+
+          import com.customhand.HandRender;
+          import com.mojang.blaze3d.vertex.PoseStack;
+          import net.minecraft.client.player.AbstractClientPlayer;
+          import net.minecraft.client.renderer.ItemInHandRenderer;
+          import net.minecraft.client.renderer.SubmitNodeCollector;
+          import net.minecraft.world.InteractionHand;
+          import net.minecraft.world.item.ItemStack;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(ItemInHandRenderer.class)
+          public class ItemInHandRendererMixin {
+              @Inject(method = "renderArmWithItem", at = @At("HEAD"), cancellable = true)
+              private void customhand$render(AbstractClientPlayer player, float partialTick, float pitch, InteractionHand hand,
+                                             float swing, ItemStack stack, float equip, PoseStack pose,
+                                             SubmitNodeCollector collector, int light, CallbackInfo ci) {
+                  if (HandRender.render((ItemInHandRenderer) (Object) this, player, hand, swing, stack, equip, pose, collector, light)) {
+                      ci.cancel();
+                  }
+              }
+          }
+          CH_EOF
+          mkdir -p 'src/main/resources/assets/customhand/lang'
+          cat > 'src/main/resources/assets/customhand/lang/en_us.json' <<'CH_EOF'
+          {
+            "key.category.customhand.main": "Custom Hand",
+            "key.customhand.settings": "Buka pengaturan",
+            "key.customhand.recipes": "Buka daftar resep"
+          }
+          CH_EOF
+          mkdir -p 'src/main/resources/assets/customhand/post_effect'
+          cat > 'src/main/resources/assets/customhand/post_effect/motion_1.json' <<'CH_EOF'
+          {
+            "targets": { "swap": { "persistent": true }, "prev": { "persistent": true } },
+            "passes": [
+              {
+                "vertex_shader": "minecraft:core/screenquad",
+                "fragment_shader": "customhand:post/motion_blur",
+                "inputs": [
+                  { "sampler_name": "In", "target": "minecraft:main" },
+                  { "sampler_name": "Prev", "target": "prev" }
+                ],
+                "output": "swap",
+                "uniforms": { "MotionConfig": [ { "name": "Amount", "type": "float", "value": 0.3 } ] }
+              },
+              {
+                "vertex_shader": "minecraft:core/screenquad",
+                "fragment_shader": "minecraft:post/blit",
+                "inputs": [ { "sampler_name": "In", "target": "swap" } ],
+                "output": "prev",
+                "uniforms": { "BlitConfig": [ { "name": "ColorModulate", "type": "vec4", "value": [1.0, 1.0, 1.0, 1.0] } ] }
+              },
+              {
+                "vertex_shader": "minecraft:core/screenquad",
+                "fragment_shader": "minecraft:post/blit",
+                "inputs": [ { "sampler_name": "In", "target": "swap" } ],
+                "output": "minecraft:main",
+                "uniforms": { "BlitConfig": [ { "name": "ColorModulate", "type": "vec4", "value": [1.0, 1.0, 1.0, 1.0] } ] }
+              }
+            ]
+          }
+          CH_EOF
+          mkdir -p 'src/main/resources/assets/customhand/post_effect'
+          cat > 'src/main/resources/assets/customhand/post_effect/motion_2.json' <<'CH_EOF'
+          {
+            "targets": { "swap": { "persistent": true }, "prev": { "persistent": true } },
+            "passes": [
+              {
+                "vertex_shader": "minecraft:core/screenquad",
+                "fragment_shader": "customhand:post/motion_blur",
+                "inputs": [
+                  { "sampler_name": "In", "target": "minecraft:main" },
+                  { "sampler_name": "Prev", "target": "prev" }
+                ],
+                "output": "swap",
+                "uniforms": { "MotionConfig": [ { "name": "Amount", "type": "float", "value": 0.5 } ] }
+              },
+              {
+                "vertex_shader": "minecraft:core/screenquad",
+                "fragment_shader": "minecraft:post/blit",
+                "inputs": [ { "sampler_name": "In", "target": "swap" } ],
+                "output": "prev",
+                "uniforms": { "BlitConfig": [ { "name": "ColorModulate", "type": "vec4", "value": [1.0, 1.0, 1.0, 1.0] } ] }
+              },
+              {
+                "vertex_shader": "minecraft:core/screenquad",
+                "fragment_shader": "minecraft:post/blit",
+                "inputs": [ { "sampler_name": "In", "target": "swap" } ],
+                "output": "minecraft:main",
+                "uniforms": { "BlitConfig": [ { "name": "ColorModulate", "type": "vec4", "value": [1.0, 1.0, 1.0, 1.0] } ] }
+              }
+            ]
+          }
+          CH_EOF
+          mkdir -p 'src/main/resources/assets/customhand/post_effect'
+          cat > 'src/main/resources/assets/customhand/post_effect/motion_3.json' <<'CH_EOF'
+          {
+            "targets": { "swap": { "persistent": true }, "prev": { "persistent": true } },
+            "passes": [
+              {
+                "vertex_shader": "minecraft:core/screenquad",
+                "fragment_shader": "customhand:post/motion_blur",
+                "inputs": [
+                  { "sampler_name": "In", "target": "minecraft:main" },
+                  { "sampler_name": "Prev", "target": "prev" }
+                ],
+                "output": "swap",
+                "uniforms": { "MotionConfig": [ { "name": "Amount", "type": "float", "value": 0.7 } ] }
+              },
+              {
+                "vertex_shader": "minecraft:core/screenquad",
+                "fragment_shader": "minecraft:post/blit",
+                "inputs": [ { "sampler_name": "In", "target": "swap" } ],
+                "output": "prev",
+                "uniforms": { "BlitConfig": [ { "name": "ColorModulate", "type": "vec4", "value": [1.0, 1.0, 1.0, 1.0] } ] }
+              },
+              {
+                "vertex_shader": "minecraft:core/screenquad",
+                "fragment_shader": "minecraft:post/blit",
+                "inputs": [ { "sampler_name": "In", "target": "swap" } ],
+                "output": "minecraft:main",
+                "uniforms": { "BlitConfig": [ { "name": "ColorModulate", "type": "vec4", "value": [1.0, 1.0, 1.0, 1.0] } ] }
+              }
+            ]
+          }
+          CH_EOF
+          mkdir -p 'src/main/resources/assets/customhand/shaders/post'
+          cat > 'src/main/resources/assets/customhand/shaders/post/motion_blur.fsh' <<'CH_EOF'
+          #version 330
+
+          uniform sampler2D InSampler;
+          uniform sampler2D PrevSampler;
+
+          layout(std140) uniform MotionConfig {
+              float Amount;
+          };
+
+          in vec2 texCoord;
+
+          out vec4 fragColor;
+
+          void main() {
+              vec3 now = texture(InSampler, texCoord).rgb;
+              vec3 before = texture(PrevSampler, texCoord).rgb;
+              fragColor = vec4(mix(now, before, Amount), 1.0);
+          }
+          CH_EOF
+          mkdir -p 'src/main/resources'
+          cat > 'src/main/resources/customhand.mixins.json' <<'CH_EOF'
+          {
+            "required": true,
+            "package": "com.customhand.mixin",
+            "compatibilityLevel": "JAVA_21",
+            "client": ["ItemInHandRendererMixin", "ContainerScreenAccessor", "GameRendererMixin"],
+            "injectors": { "defaultRequire": 1 }
+          }
+          CH_EOF
+          mkdir -p 'src/main/resources'
+          cat > 'src/main/resources/fabric.mod.json' <<'CH_EOF'
+          {
+            "schemaVersion": 1,
+            "id": "customhand",
+            "version": "1.2.0",
+            "name": "Custom Hand",
+            "description": "Tangan custom, blok 3D, info blok, dan penampil resep ringan.",
+            "environment": "client",
+            "entrypoints": { "client": ["com.customhand.CustomHand"] },
+            "mixins": ["customhand.mixins.json"],
+            "depends": { "fabricloader": ">=0.18.1", "minecraft": "1.21.11", "java": ">=21", "fabric-api": "*" }
+          }
+          CH_EOF
+
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 25 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '9.8.2' }
+      - run: gradle build
+      - uses: actions/upload-artifact@v4
+        with: { name: custom-hand, path: build/libs/*.jar }
